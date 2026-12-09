@@ -1,10 +1,10 @@
 % --- BBM92 szimuláció: forrás -> zajos, csillapító csatornák -> Alice és Bob (detektorokkal, afterpulse) ---
-% Sűrűségmátrixos leírás, ideális összefonódott forrás, mindkét karon bit-flip és
+% Sűrűségmátrixos leírás, ideális összefonódott forrás, mindkét oldalon bit-flip és
 % depolarizáló zaj + csillapítás, Alice-nál és Bobnál is nem ideális, afterpulse-os detektorok.
 %
 %   Forrás:   minden pulzusban egy összefonódott pár, |Phi+> = (|00> + |11>)/sqrt(2),
 %             rho = |Phi+><Phi+| (4x4); az egyik qubit Alice-hoz, a másik Bobhoz megy
-%   Csatorna: karonként Kraus-operátorok, ugyanaz a zaj, mint a BB84-ben:
+%   Csatorna: oldalanként Kraus-operátorok, ugyanaz a zaj, mint a BB84-ben:
 %               depolarizáció: rho -> (1-p) rho + p/3 (X rho X + Y rho Y + Z rho Z)
 %               bit-flip:      rho -> (1-p) rho + p X rho X
 %             a közös állapotra kron(K_A, K_B) hat (a csillapítás a POVM-ben van)
@@ -22,6 +22,14 @@
 %   Sifting:  csak a koincidenciás (mindkét oldalon pontosan egy klikk) ÉS egyező
 %             bázisú párok maradnak
 %   Utófeldolgozás
+%
+%   Romlás (öregedés a futás alatt):
+%     A depolarizáció, a bit-flip (oldalanként külön), a detektor-hatásfok és a
+%     sötétzaj-ráta (detektoronként külön) a futás elejétől a végéig lineárisan változhat; a
+%     végére a romlás arányában (pl. p_dep = 0.02 és romlas_dep = 0.2 esetén a végén 0.024). A pár
+%     klikk-valószínűségeit (Pt) ilyenkor romlas_lepes pulzusonként újraszámolja (par_tabla,
+%     a fájl végén), a sötétzajt inhomogén Poisson-folyamatként sorsolja. A QBER időbeli
+%     alakulását n_szak egyenlő szakaszra bontva is kiírja.
 
 clear; clc; rng('shuffle');
 
@@ -58,6 +66,26 @@ p_ap        = [0.05, 0.05;      % P(egy lavina csapdába ejt egy töltéshordoz�
 tau_ap      = 100e-9;           % a csapdázott töltéshordozó élettartama [s]
 
 assert(T_gate <= dt, 'A kapu (T_gate) nem lehet hosszabb a pulzusperiódusnál.');
+
+%% Romlás — paraméter (a futás elejétől a végéig lineárisan)
+% A futás f-ed részénél (0 <= f <= 1) az érték:
+%   p_dep, p_bf, lambda_dark:  kezdőérték * (1 + romlás * f)   (nő)
+%   eta_D:                     kezdőérték * (1 - romlás * f)   (csökken)
+% A futás végén tehát pl. p_dep * (1 + romlas_dep). 0: nincs romlás.
+% A csatorna romlása oldalanként (forrás -> Alice, forrás -> Bob), mint a p_dep és a p_bf;
+% a detektoroké detektoronként, mint az eta_D (sor: 1 = Alice, 2 = Bob; oszlop: D0, D1).
+romlas_dep   = [0, 0];  % a depolarizáció növekedése a futás végére (0.2 = +20%): forrás -> Alice, forrás -> Bob
+romlas_bf    = [0, 0];  % a bit-flip növekedése a futás végére: forrás -> Alice, forrás -> Bob
+romlas_eta   = [0, 0;           % a detektor-hatásfok csökkenése a futás végére (0.2 = -20%): Alice
+                0, 0];          %                                                              Bob
+romlas_dark  = [0, 0;           % a sötétszámlálási ráta növekedése a futás végére: Alice
+                0, 0];          %                                                   Bob
+romlas_lepes = 1e4;     % ennyi pulzusonként számolja újra a pár klikk-valószínűségeit
+van_romlas   = any([romlas_dep, romlas_bf, romlas_eta(:)', romlas_dark(:)'] ~= 0);
+assert(min([romlas_dep, romlas_bf, romlas_eta(:)', romlas_dark(:)']) >= 0 && all(romlas_eta(:) <= 1), ...
+    'A romlás nem lehet negatív, és a hatásfok legfeljebb 100%-kal csökkenhet.');
+assert(all(p_dep.*(1 + romlas_dep) <= 1) && all(p_bf.*(1 + romlas_bf) <= 1), ...
+    'A romlás után a depolarizáció és a bit-flip valószínűsége sem lehet 1-nél nagyobb.');
 
 %% Utófeldolgozás — paraméter
 v_pe    = 0.5;          % a paraméterbecslésre feláldozott hányad (előadás: BB84-nél a fele)
@@ -124,14 +152,14 @@ Z  = [1 0; 0 -1];
 % Oldalanként (1 = forrás -> Alice, 2 = forrás -> Bob) ugyanaz, mint a BB84-ben:
 % depolarizáció, majd bit-flip; egymás után alkalmazva a Kraus-operátorok minden
 % párosításának szorzata, Oldalanként 4 x 2 = 8 operátor.
-K_kar = cell(1, 2);
+K_oldal = cell(1, 2);
 for s = 1:2
     K_dep = {sqrt(1 - p_dep(s)) * I2, sqrt(p_dep(s)/3) * X, sqrt(p_dep(s)/3) * Y, sqrt(p_dep(s)/3) * Z};
     K_bf  = {sqrt(1 - p_bf(s)) * I2, sqrt(p_bf(s)) * X};
-    K_kar{s} = {};
+    K_oldal{s} = {};
     for a2 = 1:numel(K_bf)
         for a3 = 1:numel(K_dep)
-            K_kar{s}{end+1} = K_bf{a2} * K_dep{a3};
+            K_oldal{s}{end+1} = K_bf{a2} * K_dep{a3};
         end
     end
 end
@@ -139,9 +167,9 @@ end
 % A két oldal egymástól független, ezért a közös 4x4-es állapotra ható Kraus-operátorok
 % a két oldal operátorainak tenzorszorzatai: kron(K_A{i}, K_B{j}), itt 8 x 8 = 64 darab.
 K = {};
-for i = 1:numel(K_kar{1})
-    for j = 1:numel(K_kar{2})
-        K{end+1} = kron(K_kar{1}{i}, K_kar{2}{j}); %#ok<SAGROW>
+for i = 1:numel(K_oldal{1})
+    for j = 1:numel(K_oldal{2})
+        K{end+1} = kron(K_oldal{1}{i}, K_oldal{2}{j}); %#ok<SAGROW>
     end
 end
 
@@ -174,6 +202,10 @@ for a = 1:2
     end
 end
 C = cumsum(Pt, 2);                  % kumulált valószínűségek a sorsoláshoz
+% A romló paraméterekhez a fájl végi par_tabla ugyanezt számolja; a kezdőértékekkel
+% ugyanazt a táblázatot kell adnia
+assert(max(abs(par_tabla(rho, Pi, T_side, p_dep, p_bf, eta_D) - Pt), [], 'all') < 1e-12, ...
+    'A par_tabla eltér a fenti táblázattól.');
 
 % |─o1-|o2|----o3-----|o4|-o5-|----o6-----|----o7----|----o8---|---------o9----------|
 
@@ -187,8 +219,16 @@ fprintf('Detektorok (Alice | Bob): eta = [%g %g | %g %g], sötét = [%g %g | %g 
 fprintf('  holtidő = %g ns, kapu = %g ps, jitter = %g ps\n', tau_dead*1e9, T_gate*1e12, sigma_jit*1e12);
 fprintf('Afterpulse (Alice | Bob): p_ap = [%g %g | %g %g], tau_ap = %g ns\n', ...
     p_ap(1,:), p_ap(2,:), tau_ap*1e9);
+if van_romlas
+    fprintf(['Romlás a futás végére (lineárisan): p_dep [%g | %g] -> [%g | %g], p_bf [%g | %g] -> [%g | %g]\n' ...
+        '  eta [%g %g | %g %g] -> [%g %g | %g %g], sötét [%g %g | %g %g] -> [%g %g | %g %g] Hz\n'], ...
+        p_dep, p_dep.*(1 + romlas_dep), p_bf, p_bf.*(1 + romlas_bf), ...
+        eta_D.', (eta_D.*(1 - romlas_eta)).', lambda_dark.', (lambda_dark.*(1 + romlas_dark)).');
+else
+    fprintf('Romlás: nincs\n');
+end
 bazis = {'Z', 'X'};
-fprintf('\nJelklikk-valószínűségek páronként (A = csak Alice-nál, B = csak Bobnál):\n');
+fprintf('\nJelklikk-valószínűségek páronként (a futás elején; A = csak Alice-nál, B = csak Bobnál):\n');
 fprintf('Bázis (A,B) | P(00)      P(01)      P(10)      P(11)      | P(A)       P(B)       P(egyik sem)\n');
 for a = 1:2
     for b = 1:2
@@ -214,6 +254,13 @@ ap_pending   = repmat({zeros(1,0)}, 1, 4);   % függő felszabadulások abszolú
 det_nev      = {'Alice D0', 'Alice D1', 'Bob D0', 'Bob D1'};
 key_a        = cell(1, N_chunks);   % Alice és Bob siftelt kulcsa chunkonként
 key_b        = cell(1, N_chunks);
+n_szak       = 10;                  % a futás ennyi egyenlő időszakaszára számolja a QBER-t is
+tot_sifted_sz = zeros(n_szak, 2);   % siftelt bitek szakaszonként és bázisonként (Z, X)
+tot_errors_sz = zeros(n_szak, 2);   % hibák szakaszonként és bázisonként
+tot_ph_sz    = zeros(n_szak, 2);    % fotonklikkek szakaszonként és oldalanként (Alice, Bob)
+tot_nz_sz    = zeros(n_szak, 2);    % zajklikkek (sötét + afterpulse) szakaszonként és oldalanként
+tot_N_sz     = zeros(n_szak, 1);    % párok szakaszonként
+T_total      = N_total * dt;        % a teljes futás ideje [s] (a romláshoz)
 
 fprintf('\nIndulás: %d pár (%g s @ %g GHz), %d chunk\n', ...
     N_total, T_sim, f_rep/1e9, N_chunks);
@@ -226,6 +273,9 @@ for c = 1:N_chunks
     N       = min(chunk_pulses, N_total - (c-1)*chunk_pulses);
     t0      = (c-1) * chunk_pulses * dt;    % a chunk abszolút kezdőideje
     T_chunk = N * dt;
+    % a pulzus szakasza (a futás n_szak egyenlő része), a QBER időbeli alakulásához
+    sz = min(n_szak, ceil(((c-1)*chunk_pulses + (1:N)) / N_total * n_szak));
+    tot_N_sz = tot_N_sz + accumarray(sz', 1, [n_szak 1]);
 
     % ----- Bázisválasztás (egymástól függetlenül) -----
     alice_bases = randi([0 1], 1, N);           % 0 = Z, 1 = X
@@ -242,7 +292,22 @@ for c = 1:N_chunks
     % C(index, 1:8) = minden pulzushoz kiveszi a saját bázispárjának 8 határát
     % U>=C(index, 1:8) logikai mátrix, soronként a 8 határhoz tartozó igaz/hamis értékek
     % sum(..., 2) = soronként összegzi, hány határ van u alatt, ebből szakasz sorszámot csinál
-    o = 1 + sum(u >= C(index, 1:8), 2)';
+    if van_romlas
+        % Romlás: romlas_lepes pulzusonként a lépés közepén érvényes paraméterekkel
+        % számolt táblázat. A lépések kumulált táblázatai egymás alatt vannak (lépésenként
+        % 4 sor), a pulzus sora: index + 4*(lépés - 1).
+        n_lep = ceil(N / romlas_lepes);
+        Cr    = zeros(4*n_lep, 9);
+        for lp = 1:n_lep
+            f = min(((c-1)*chunk_pulses + (lp - 0.5)*romlas_lepes) / N_total, 1);   % a futás hányad része
+            Cr(4*(lp-1) + (1:4), :) = cumsum(par_tabla(rho, Pi, T_side, p_dep.*(1 + romlas_dep*f), ...
+                p_bf.*(1 + romlas_bf*f), eta_D.*(1 - romlas_eta*f)), 2);
+        end
+        lep = ceil((1:N) / romlas_lepes);       % a pulzus melyik lépésbe esik
+        o   = 1 + sum(u >= Cr(index + 4*(lep - 1), 1:8), 2)';
+    else
+        o   = 1 + sum(u >= C(index, 1:8), 2)';
+    end
     
     % o − 1 = (x−1) + 3·(y−1)
     x = mod(o - 1, 3) + 1;                      % 1 = D0, 2 = D1, 3 = nincs jelklikk, Alice
@@ -260,8 +325,18 @@ for c = 1:N_chunks
         % sötétzaj: Poisson-folyamat a teljes chunkra (a kapun kívül is)
         % a darabszám Poisson-eloszlású, az időpontok egyenletesen szórnak
         % itt kell a Statistics and Machine Learning Toolbox, a poissrnd() függvény miatt
-        N_dark = poissrnd(lambda_dark(s, dd) * T_chunk);
-        t_dark = T_chunk * rand(1, N_dark);
+        if romlas_dark(s, dd) > 0
+            % a ráta lineárisan nő: a chunk végi (legnagyobb) rátával sorsol, majd minden
+            % eseményt lambda(t) / lambda_max eséllyel megtart (inhomogén Poisson-folyamat)
+            lam_max = lambda_dark(s, dd) * (1 + romlas_dark(s, dd) * (t0 + T_chunk) / T_total);
+            N_dark  = poissrnd(lam_max * T_chunk);
+            t_dark  = T_chunk * rand(1, N_dark);
+            lam_t   = lambda_dark(s, dd) * (1 + romlas_dark(s, dd) * (t0 + t_dark) / T_total);
+            t_dark  = t_dark(rand(1, N_dark) < lam_t / lam_max);
+        else
+            N_dark = poissrnd(lambda_dark(s, dd) * T_chunk);
+            t_dark = T_chunk * rand(1, N_dark);
+        end
 
         % a jel és sötétzaj időpontjait egyesítjük, és sorba rendezzük
         % a forrás típusát is tároljuk (1 = jel, 2 = sötét)
@@ -335,6 +410,10 @@ for c = 1:N_chunks
         % tot_src(d,1) = jelkikkek száma, tot_src(d,2) = sötétklikkek száma, tot_src(d,3) = afterpulse-ok száma
         pulse_clicks(d, [k(keep), round(t_ap/dt + 0.5)]) = true;
         tot_src(d,:) = tot_src(d,:) + [nnz(src(keep) == 1), nnz(src(keep) == 2), numel(t_ap)];
+        % ugyanez szakaszonként, oldalanként: foton (jel) és zaj (sötét + afterpulse)
+        k_keep = k(keep);  src_keep = src(keep);
+        tot_ph_sz(:,s) = tot_ph_sz(:,s) + accumarray(sz(k_keep(src_keep == 1))', 1, [n_szak 1]);
+        tot_nz_sz(:,s) = tot_nz_sz(:,s) + accumarray(sz([k_keep(src_keep == 2), round(t_ap/dt + 0.5)])', 1, [n_szak 1]);
     end
 
     % ----- Bitek oldalanként -----
@@ -365,10 +444,14 @@ for c = 1:N_chunks
     key_b{c}     = bob_bits(sift) == 1;
 
     % bázisonként is: a bit-flip csak a Z bázisban okoz hibát
+    % szakaszonként is (a futás n_szak egyenlő része), a QBER időbeli alakulásához
     for b = 1:2
         sb = sift & (alice_bases == b-1);
         tot_sifted_b(b) = tot_sifted_b(b) + nnz(sb);
         tot_errors_b(b) = tot_errors_b(b) + nnz(alice_bits(sb) ~= bob_bits(sb));
+        hb = sb & (alice_bits ~= bob_bits);
+        tot_sifted_sz(:,b) = tot_sifted_sz(:,b) + accumarray(sz(sb)', 1, [n_szak 1]);
+        tot_errors_sz(:,b) = tot_errors_sz(:,b) + accumarray(sz(hb)', 1, [n_szak 1]);
     end
 
     if mod(c, max(1, round(N_chunks/10))) == 0 || c == N_chunks
@@ -385,23 +468,37 @@ QBER_b = tot_errors_b ./ max(tot_sifted_b, 1);
 %   jel:   a foton az egyik detektoron kattan, és a MÁSIKON nincs sötétklikk: p (1-q)
 %   sötét: nincs jelklikk, és pontosan egy detektoron van sötétklikk:   (1-p) 2q (1-q)
 % (ha a jel mellé a másik detektoron sötétklikk jön, abból dupla klikk lesz -> eldobva)
-p_A    = T_A * mean(eta_D(1,:));                % jelklikk Alice-nál / pulzus
-p_B    = T_B * mean(eta_D(2,:));                % jelklikk Bobnál / pulzus
-q_A    = mean(lambda_dark(1,:)) * T_gate;       % sötétklikk egy detektoron / pulzus
-q_B    = mean(lambda_dark(2,:)) * T_gate;
-s_A    = p_A * (1 - q_A);                       % egy klikk, a fotontól
-s_B    = p_B * (1 - q_B);
-n_A    = (1 - p_A) * 2*q_A * (1 - q_A);         % egy klikk, sötétzajtól
-n_B    = (1 - p_B) * 2*q_B * (1 - q_B);
-c_true = s_A * s_B;                             % valódi koincidencia: mindkét oldalon a pár fotonja
-c_acc  = s_A*n_B + n_A*s_B + n_A*n_B;           % véletlen koincidencia: legalább az egyik sötét
+% Romlásnál a paraméterek időben változnak: a várt értékeket a futás n_szak egyenlő
+% szakaszára számolja, a szakasz közepén érvényes paraméterekkel (oszlopvektorok, egy sor
+% egy szakasz), majd átlagol. Romlás nélkül minden szakasz ugyanaz.
+f_sz   = ((1:n_szak)' - 0.5) / n_szak * van_romlas;   % a szakasz közepe a futás arányában (romlás nélkül 0)
+% hatásfok és sötétzaj-ráta szakaszonként (sor) és detektoronként (oszlop: D0, D1)
+eta_A  = eta_D(1,:) .* (1 - romlas_eta(1,:) .* f_sz);
+eta_B  = eta_D(2,:) .* (1 - romlas_eta(2,:) .* f_sz);
+drk_A  = lambda_dark(1,:) .* (1 + romlas_dark(1,:) .* f_sz);
+drk_B  = lambda_dark(2,:) .* (1 + romlas_dark(2,:) .* f_sz);
+p_A_sz = T_A * mean(eta_A, 2);                  % jelklikk Alice-nál / pulzus
+p_B_sz = T_B * mean(eta_B, 2);                  % jelklikk Bobnál / pulzus
+q_A_sz = mean(drk_A, 2) * T_gate;               % sötétklikk egy detektoron / pulzus
+q_B_sz = mean(drk_B, 2) * T_gate;
+s_A_sz = p_A_sz .* (1 - q_A_sz);                % egy klikk, a fotontól
+s_B_sz = p_B_sz .* (1 - q_B_sz);
+n_A_sz = (1 - p_A_sz) .* 2.*q_A_sz .* (1 - q_A_sz);  % egy klikk, sötétzajtól
+n_B_sz = (1 - p_B_sz) .* 2.*q_B_sz .* (1 - q_B_sz);
+p_A = mean(p_A_sz);  p_B = mean(p_B_sz);  q_A = mean(q_A_sz);  q_B = mean(q_B_sz);   % időátlagok
+s_A = mean(s_A_sz);  s_B = mean(s_B_sz);  n_A = mean(n_A_sz);  n_B = mean(n_B_sz);
+c_true = mean(s_A_sz .* s_B_sz);                % valódi koincidencia: mindkét oldalon a pár fotonja
+c_acc  = mean(s_A_sz.*n_B_sz + n_A_sz.*s_B_sz + n_A_sz.*n_B_sz);   % véletlen: legalább az egyik sötét
 
-% A csatorna-zaj hibája egyező bázisnál, karonként (oszlop: Alice, Bob karja):
-q_dep = 2*p_dep/3;                              % depolarizáció: X és Y fordít Z-ben, Y és Z fordít X-ben
-e_kar = [p_bf.*(1-q_dep) + (1-p_bf).*q_dep;     % Z: a bit-flip VAGY a depolarizáció fordít
-         q_dep];                                % X: a bit-flip nem hat
-% A pár bitjei akkor térnek el, ha pontosan az egyik kar fordított (ha mindkettő, újra egyeznek):
-e_b = (e_kar(:,1).*(1-e_kar(:,2)) + (1-e_kar(:,1)).*e_kar(:,2))';
+% A csatorna-zaj hibája egyező bázisnál, oldalanként és szakaszonként (oszlop: Alice, Bob oldala):
+pd_sz = p_dep .* (1 + romlas_dep.*f_sz);        % n_szak x 2
+pb_sz = p_bf  .* (1 + romlas_bf.*f_sz);
+q_dep = 2*pd_sz/3;                              % depolarizáció: X és Y fordít Z-ben, Y és Z fordít X-ben
+e_Z   = pb_sz.*(1-q_dep) + (1-pb_sz).*q_dep;    % Z: a bit-flip VAGY a depolarizáció fordít
+e_X   = q_dep;                                  % X: a bit-flip nem hat
+% A pár bitjei akkor térnek el, ha pontosan az egyik oldalon fordult a bit (ha mindkettő, újra egyeznek):
+e_b_sz = [e_Z(:,1).*(1-e_Z(:,2)) + (1-e_Z(:,1)).*e_Z(:,2), ...
+          e_X(:,1).*(1-e_X(:,2)) + (1-e_X(:,1)).*e_X(:,2)];   % sor: szakasz, oszlop: Z, X
 R_tau  = f_rep * ([p_A, p_B]/2 + [q_A, q_B]) * tau_dead;
 
 % Afterpulse / klikk telítés nélkül: a felszabadulás a holtidő után, egy kapuba esik
@@ -422,9 +519,19 @@ ph_m   = [sum(tot_src(1:2,1)), sum(tot_src(3:4,1))] / N_total;
 nz_m   = [sum(tot_src(1:2,2:3), 'all'), sum(tot_src(3:4,2:3), 'all')] / N_total;
 c_tr_m = ph_m(1) * ph_m(2);
 c_ac_m = ph_m(1)*nz_m(2) + nz_m(1)*ph_m(2) + nz_m(1)*nz_m(2);
+% Ugyanez szakaszonként (a szakasz mért klikkjeiből):
+ph_sz   = tot_ph_sz ./ max(tot_N_sz, 1);
+nz_sz   = tot_nz_sz ./ max(tot_N_sz, 1);
+c_tr_sz = ph_sz(:,1) .* ph_sz(:,2);
+c_ac_sz = ph_sz(:,1).*nz_sz(:,2) + nz_sz(:,1).*ph_sz(:,2) + nz_sz(:,1).*nz_sz(:,2);
 % A valódi koincidenciák e_b, a véletlenek 1/2 eséllyel hibásak:
+QBER_v_sz = (e_b_sz.*c_tr_sz + 0.5*c_ac_sz) ./ (c_tr_sz + c_ac_sz);
+% Az egész futásra: e_b a szakaszok valódi koincidenciáival súlyozva (romlás nélkül minden
+% szakaszé ugyanaz, így ez maga az e_b)
+e_b      = sum(e_b_sz .* c_tr_sz, 1) / max(sum(c_tr_sz), realmin);
 QBER_v_b = (e_b*c_tr_m + 0.5*c_ac_m) / (c_tr_m + c_ac_m);
 QBER_v   = mean(QBER_v_b);                      % a két bázis egyforma valószínű
+QBER_sz  = tot_errors_sz ./ max(tot_sifted_sz, 1);   % mért QBER szakaszonként (sor) és bázisonként
 
 fprintf('\n--- BBM92 (zajos csatorna + detektorok + afterpulse) eredmények ---\n');
 fprintf('Szimulált idő: %g s | futásidő: %.1f s\n', N_total/f_rep, toc);
@@ -445,6 +552,14 @@ fprintf('Siftelt kulcs: %d bit | siftelt kulcsráta: %.4g bit/s\n', ...
 fprintf('QBER:   %.4f%%  (várt a mért klikkekből: %.4f%%)\n', 100*QBER, 100*QBER_v);
 fprintf('  Z-ben: %.4f%%  (várt: %.4f%%)\n', 100*QBER_b(1), 100*QBER_v_b(1));
 fprintf('  X-ben: %.4f%%  (várt: %.4f%%)\n', 100*QBER_b(2), 100*QBER_v_b(2));
+if van_romlas
+    fprintf('QBER időben (a futás %d egyenlő szakasza, zárójelben a várt):\n', n_szak);
+    for k = 1:n_szak
+        fprintf('  %2d. szakasz: Z %.3f%% (%.3f%%) | X %.3f%% (%.3f%%)  [%d / %d siftelt bit]\n', k, ...
+            100*QBER_sz(k,1), 100*QBER_v_sz(k,1), 100*QBER_sz(k,2), 100*QBER_v_sz(k,2), ...
+            tot_sifted_sz(k,1), tot_sifted_sz(k,2));
+    end
+end
 fprintf('Bias: P(0) = %.6f\n', tot_n0 / max(tot_sifted, 1));
 
 %% Utófeldolgozás
@@ -613,3 +728,57 @@ fprintf('Egyeztetett kulcsráta: %.4g bit/s | nyilvános bitek: %d paritás + %d
     n_rec/T_real, leak_kept, t_conf*n_kept, 100*(leak_kept + t_conf*n_kept)/n_rec);
 fprintf('Alice és Bob kulcsa azonos: %d | Bias: P(0) = %.6f\n', isequal(ka, kb), mean(~ka));
 fprintf('Utófeldolgozás futásideje: %.1f s\n', toc);
+
+
+%% Helyi függvény
+function Pt = par_tabla(rho, Pi, T_side, p_dep, p_bf, eta_D)
+% A pár jelklikk-valószínűségei adott zajjal és hatásfokkal, ugyanúgy, mint a fenti
+% "Mérés", "Csatorna" és "Táblázat" rész: POVM oldalanként (a csillapítással együtt),
+% oldalanként depolarizáció és bit-flip, a közös állapotra kron(K_A, K_B).
+% Pt(a + 2*(b-1), x + 3*(y-1)): a, b = Alice és Bob bázisa; x, y = 1: D0, 2: D1, 3: nincs.
+% A romláshoz kell: a fő ciklus ezzel számolja újra a táblázatot a romló paraméterekkel.
+I2 = eye(2);
+X  = [0 1; 1 0];
+Y  = [0 -1i; 1i 0];
+Z  = [1 0; 0 -1];
+
+E = zeros(2, 2, 3, 2, 2);               % E(:,:,kimenet,bázis,oldal)
+for s = 1:2
+    for b = 1:2
+        E(:,:,1,b,s) = T_side(s) * eta_D(s,1) * Pi(:,:,1,b);
+        E(:,:,2,b,s) = T_side(s) * eta_D(s,2) * Pi(:,:,2,b);
+        E(:,:,3,b,s) = I2 - E(:,:,1,b,s) - E(:,:,2,b,s);
+    end
+end
+
+K_oldal = cell(1, 2);                   % oldalanként 4 x 2 = 8 Kraus-operátor
+for s = 1:2
+    K_dep = {sqrt(1 - p_dep(s)) * I2, sqrt(p_dep(s)/3) * X, sqrt(p_dep(s)/3) * Y, sqrt(p_dep(s)/3) * Z};
+    K_bf  = {sqrt(1 - p_bf(s)) * I2, sqrt(p_bf(s)) * X};
+    K_oldal{s} = cell(1, numel(K_bf) * numel(K_dep));
+    for a2 = 1:numel(K_bf)
+        for a3 = 1:numel(K_dep)
+            K_oldal{s}{a3 + numel(K_dep)*(a2-1)} = K_bf{a2} * K_dep{a3};
+        end
+    end
+end
+
+rho_B = zeros(4, 4);
+for i = 1:numel(K_oldal{1})
+    for j = 1:numel(K_oldal{2})
+        K = kron(K_oldal{1}{i}, K_oldal{2}{j});
+        rho_B = rho_B + K * rho * K';
+    end
+end
+
+Pt = zeros(4, 9);
+for a = 1:2
+    for b = 1:2
+        for x = 1:3
+            for y = 1:3
+                Pt(a + 2*(b-1), x + 3*(y-1)) = real(trace(kron(E(:,:,x,a,1), E(:,:,y,b,2)) * rho_B));
+            end
+        end
+    end
+end
+end
